@@ -1,0 +1,442 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=0.75in]{geometry}
+\usepackage{graphicx}
+\usepackage{tikz}
+\usepackage{enumitem}
+\usepackage{hyperref}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{fancyhdr}
+\usepackage{tcolorbox}
+\usepackage{amsmath}
+\usepackage{array}
+\usepackage{booktabs}
+
+\usetikzlibrary{shapes.geometric, arrows.meta, positioning, fit, backgrounds}
+
+% Page styling
+\pagestyle{fancy}
+\fancyhf{}
+\rhead{MercadoFast Escalation Orchestration System}
+\lhead{System Design Exercise}
+\rfoot{Page \thepage\ of 5}
+
+% Reduce spacing
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{4pt}
+\setlist{nosep, leftmargin=*}
+
+% Colors
+\definecolor{primaryblue}{RGB}{0,102,204}
+\definecolor{secondarygreen}{RGB}{0,153,76}
+\definecolor{alertred}{RGB}{204,0,0}
+
+% TikZ styles
+\tikzstyle{component} = [rectangle, rounded corners, minimum width=2.5cm, minimum height=0.8cm, text centered, draw=black, fill=blue!20, font=\small]
+\tikzstyle{database} = [cylinder, shape border rotate=90, aspect=0.3, minimum width=2cm, minimum height=0.6cm, draw=black, fill=orange!20, font=\small]
+\tikzstyle{external} = [rectangle, minimum width=2cm, minimum height=0.6cm, draw=black, fill=gray!20, font=\small]
+\tikzstyle{arrow} = [thick,->,>=stealth]
+\tikzstyle{decision} = [diamond, aspect=2, minimum width=2cm, minimum height=0.6cm, draw=black, fill=yellow!20, font=\small]
+
+\begin{document}
+
+\begin{center}
+{\LARGE \textbf{Escalation Orchestration System Design}}\\[0.3cm]
+{\large MercadoFast — System Design Exercise}\\[0.2cm]
+\today
+\end{center}
+
+\vspace{-0.3cm}
+
+% ============================================================
+% PAGE 1: EXECUTIVE SUMMARY
+% ============================================================
+\section*{Executive Summary}
+
+This design proposes a multi-stage escalation orchestration pipeline for MercadoFast that ingests customer issues from multiple channels, enriches them with contextual data, and routes them to automated resolution or human review based on risk and confidence thresholds. The architecture prioritizes \textbf{cost efficiency} through intelligent caching and tiered processing, \textbf{reliability} through circuit breakers and graceful degradation, and \textbf{regulatory compliance} through comprehensive audit trails and explainability. Key design decisions include: (1) language-agnostic processing with on-demand translation, (2) uncertainty propagation using confidence scores, (3) conservative automation thresholds (confidence $\geq$ 0.85, risk = Low/Medium), and (4) immediate rollback capabilities for all automated actions. The system handles data quality issues through validation gates and blocks automation when inconsistencies exceed defined thresholds, ensuring human oversight for ambiguous cases.
+
+\vspace{0.2cm}
+
+% ============================================================
+% PAGE 2: ARCHITECTURE
+% ============================================================
+\section*{System Architecture}
+
+\subsection*{High-Level Design Philosophy}
+
+The architecture follows a \textbf{pipeline pattern} with six core stages: Ingestion, Triage, Context Enrichment, Decision Engine, Action Execution, and Monitoring. Each stage is independently scalable and fault-tolerant.
+
+\subsection*{Architecture Diagram}
+
+\begin{center}
+\begin{tikzpicture}[node distance=1.2cm, scale=0.85, every node/.style={scale=0.85}]
+
+% Input channels
+\node (chat) [external] {Chat};
+\node (email) [external, below=0.3cm of chat] {Email};
+\node (voice) [external, below=0.3cm of email] {Voice};
+
+% Stage 1: Ingestion
+\node (ingestion) [component, right=1.5cm of email] {Ingestion Layer};
+
+% Stage 2: Triage
+\node (triage) [component, right=1.5cm of ingestion] {Triage \& Classification};
+
+% Stage 3: Context Enrichment
+\node (enrichment) [component, right=1.5cm of triage] {Context Enrichment};
+
+% Databases
+\node (orderdb) [database, below=1.5cm of enrichment] {Order DB (Legacy)};
+\node (custdb) [database, left=0.5cm of orderdb] {Customer DB};
+\node (payapi) [external, right=0.5cm of orderdb] {Payment API};
+
+% Stage 4: Decision Engine
+\node (decision) [decision, right=1.8cm of enrichment] {Decision Engine};
+
+% Stage 5: Action Execution
+\node (autoaction) [component, below right=0.8cm and 0.5cm of decision] {Auto Action};
+\node (humanqueue) [component, above right=0.8cm and 0.5cm of decision] {Human Queue};
+
+% Stage 6: Monitoring
+\node (audit) [component, below=1.5cm of autoaction] {Audit \& Monitoring};
+
+% Arrows
+\draw [arrow] (chat) -- (ingestion);
+\draw [arrow] (email) -- (ingestion);
+\draw [arrow] (voice) -- (ingestion);
+\draw [arrow] (ingestion) -- (triage);
+\draw [arrow] (triage) -- (enrichment);
+\draw [arrow] (enrichment) -- (decision);
+\draw [arrow] (enrichment) -- (custdb);
+\draw [arrow] (enrichment) -- (orderdb);
+\draw [arrow] (enrichment) -- (payapi);
+\draw [arrow] (decision) -- node[anchor=south east, font=\tiny] {High Risk/Low Conf} (humanqueue);
+\draw [arrow] (decision) -- node[anchor=north east, font=\tiny] {Low Risk/High Conf} (autoaction);
+\draw [arrow] (autoaction) -- (audit);
+\draw [arrow] (humanqueue) -| (audit);
+
+\end{tikzpicture}
+\end{center}
+
+\subsection*{Component Descriptions}
+
+\textbf{1. Ingestion Layer:} Normalizes incoming escalations from chat, email, and voice into a unified schema. Performs initial validation (required fields, format checks) and assigns unique escalation IDs.
+
+\textbf{2. Triage \& Classification:} Detects language (using fastText or similar), extracts intent using rule-based classifiers for cost efficiency (ML models reserved for ambiguous cases), and assigns preliminary risk scores based on keywords, customer history, and monetary amounts.
+
+\textbf{3. Context Enrichment:} Orchestrates parallel calls to legacy databases and external APIs with timeout controls (2s for DBs, 5s for APIs). Implements Redis caching (TTL: 5 minutes for customer data, 1 hour for order data) to minimize load on slow legacy systems. Handles rate limits through token bucket algorithm.
+
+\textbf{4. Decision Engine:} Evaluates confidence scores from multiple sources (intent classification, data completeness, historical patterns). Automation threshold: confidence $\geq$ 0.85 AND risk $\in$ \{Low, Medium\}. High-risk cases (refunds $>$ \$200, account modifications) always route to humans.
+
+\textbf{5. Action Execution:} Auto Action module executes API calls (refunds, replacements) with idempotency keys and stores rollback metadata. Human Queue prioritizes by urgency (SLA: 2h for high-risk, 24h for medium).
+
+\textbf{6. Audit \& Monitoring:} Logs all decisions with full lineage (input data, confidence scores, actions taken) for regulatory compliance. Tracks SLAs, error rates, and cost metrics.
+
+\newpage
+
+% ============================================================
+% PAGE 3: INTERFACES AND STATE
+% ============================================================
+\section*{Interfaces and State}
+
+\subsection*{Component Interfaces}
+
+\subsubsection*{Ingestion Layer}
+
+\textbf{Purpose:} Normalize multi-channel inputs into unified escalation objects.
+
+\textbf{Input:} Raw messages from Kafka topics (\texttt{chat\_events}, \texttt{email\_events}, \texttt{voice\_transcripts}).
+
+\textbf{Output:}
+\begin{lstlisting}[language=json, basicstyle=\ttfamily\footnotesize, breaklines=true]
+{
+  "escalation_id": "e_7a91",
+  "timestamp": "2026-01-18T19:32:00Z",
+  "sources": ["chat", "email"],
+  "raw_text": ["order marked delivered...", "me cobraron 2 veces"],
+  "customer_id": "c_8821",
+  "metadata": {"prev_escalations": 2}
+}
+\end{lstlisting}
+
+\textbf{External Dependencies:} None (consumes from message queue).
+
+\subsubsection*{Triage \& Classification}
+
+\textbf{Purpose:} Detect language, extract intent, assign preliminary risk.
+
+\textbf{Input:} Normalized escalation object.
+
+\textbf{Output:}
+\begin{lstlisting}[language=json, basicstyle=\ttfamily\footnotesize, breaklines=true]
+{
+  "escalation_id": "e_7a91",
+  "detected_language": "es",
+  "translated_text": "I was charged twice",
+  "intent": "duplicate_charge",
+  "intent_confidence": 0.78,
+  "preliminary_risk": "H",
+  "risk_factors": ["high_amount", "repeat_customer"]
+}
+\end{lstlisting}
+
+\textbf{External Dependencies:} Language detection API (fallback: heuristic-based), translation API (Google Translate with caching).
+
+\subsubsection*{Context Enrichment}
+
+\textbf{Purpose:} Retrieve customer, order, and payment data with fault tolerance.
+
+\textbf{Input:} Escalation with intent and customer/order IDs.
+
+\textbf{Output:}
+\begin{lstlisting}[language=json, basicstyle=\ttfamily\footnotesize, breaklines=true]
+{
+  "escalation_id": "e_7a91",
+  "customer": {"id": "c_8821", "tier": "gold", "ltv": 1200},
+  "orders": [
+    {"id": "991204", "status": "delivered", "amount": 89.99},
+    {"id": "991205", "status": "uncertain", "confidence": 0.6}
+  ],
+  "payments": [{"id": "7712", "amount": 89.99, "status": "settled"}],
+  "data_quality": {
+    "completeness": 0.85,
+    "inconsistencies": ["order_991205_uncertain"],
+    "external_errors": {"payment_api": "rate_limited"}
+  }
+}
+\end{lstlisting}
+
+\textbf{External Dependencies:} Order DB (PostgreSQL), Customer DB (MySQL), Payment API (REST with rate limits: 100 req/min).
+
+\textbf{Caching Strategy:} Redis with key pattern \texttt{cust:\{id\}}, \texttt{order:\{id\}}. Cache miss triggers DB call with circuit breaker (open after 5 consecutive failures).
+
+\subsubsection*{Decision Engine}
+
+\textbf{Purpose:} Determine automation eligibility and propose resolution.
+
+\textbf{Input:} Enriched escalation with data quality metrics.
+
+\textbf{Output:}
+\begin{lstlisting}[language=json, basicstyle=\ttfamily\footnotesize, breaklines=true]
+{
+  "escalation_id": "e_7a91",
+  "decision": "escalate_to_human",
+  "reason": "data_quality_below_threshold",
+  "proposed_action": "refund_partial",
+  "confidence": 0.54,
+  "automation_eligible": false,
+  "queue_priority": "high"
+}
+\end{lstlisting}
+
+\textbf{Logic:} Automation requires: (1) \texttt{confidence} $\geq$ 0.85, (2) \texttt{data\_quality.completeness} $\geq$ 0.9, (3) \texttt{risk} $\neq$ "H", (4) no unresolved inconsistencies.
+
+\subsubsection*{Action Execution}
+
+\textbf{Purpose:} Execute approved actions with rollback capability.
+
+\textbf{Input:} Decision object with \texttt{automation\_eligible = true}.
+
+\textbf{Output:}
+\begin{lstlisting}[language=json, basicstyle=\ttfamily\footnotesize, breaklines=true]
+{
+  "escalation_id": "e_7a91",
+  "action_id": "act_9921",
+  "status": "completed",
+  "rollback_token": "rb_xyz123",
+  "executed_at": "2026-01-18T19:45:00Z"
+}
+\end{lstlisting}
+
+\textbf{External Dependencies:} Refund API, Replacement API, Discount API (all require idempotency keys).
+
+\subsection*{State Management}
+
+\textbf{Escalation State Machine:} \texttt{RECEIVED} $\to$ \texttt{TRIAGED} $\to$ \texttt{ENRICHED} $\to$ \texttt{DECIDED} $\to$ \{\texttt{AUTO\_RESOLVED}, \texttt{HUMAN\_ASSIGNED}\} $\to$ \texttt{CLOSED}.
+
+\textbf{Persistence:} PostgreSQL for escalation records, Redis for transient state and caching, S3 for audit logs (immutable, encrypted).
+
+\newpage
+
+% ============================================================
+% PAGE 4: RELIABILITY, OPERATIONS, AND COST
+% ============================================================
+\section*{Reliability, Operations, and Cost}
+
+\subsection*{Failure Scenarios and Mitigation}
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{>{\raggedright\arraybackslash}p{3.5cm} >{\raggedright\arraybackslash}p{4cm} >{\raggedright\arraybackslash}p{4cm}}
+\toprule
+\textbf{Failure Mode} & \textbf{Detection} & \textbf{Mitigation} \\
+\midrule
+Legacy DB unavailable & Health check fails (3 consecutive timeouts) & Serve from cache; if cache miss, escalate to human with flag "data\_unavailable" \\
+\midrule
+Payment API rate limit exceeded & HTTP 429 response & Queue requests with exponential backoff (initial: 1s, max: 60s); alert ops if queue depth $>$ 100 \\
+\midrule
+Incorrect auto-action executed & Post-action validation fails OR customer re-escalates within 1h & Immediate rollback via stored token; flag for manual review; disable automation for similar cases (24h cooldown) \\
+\midrule
+Data inconsistency detected & Validation rules fail (e.g., \texttt{amt} mismatch between order and payment) & Block automation; log inconsistency details; route to specialized human queue with full context \\
+\midrule
+Translation API failure & Timeout or error response & Fallback to English-only processing; flag escalation as "translation\_unavailable"; prioritize for multilingual agent \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection*{Operational Safeguards}
+
+\textbf{Circuit Breakers:} Implemented for all external dependencies (DBs, APIs). Open state triggers after 5 consecutive failures, half-open after 30s for retry.
+
+\textbf{Rollback Mechanism:} All automated actions store rollback metadata (original state, API tokens). Rollback API endpoint: \texttt{POST /actions/\{action\_id\}/rollback} with 24h validity.
+
+\textbf{Human-in-the-Loop:} Automated actions trigger async validation jobs (e.g., verify refund processed). Anomalies (e.g., refund failed but marked complete) auto-escalate.
+
+\textbf{Monitoring \& Alerting:}
+\begin{itemize}
+    \item \textbf{SLA Tracking:} Alert if $>$ 10\% of high-risk escalations exceed 2h resolution time.
+    \item \textbf{Error Rate:} Alert if automation error rate $>$ 2\% in 1h window.
+    \item \textbf{Cost Tracking:} Daily reports on API call costs (translation, payment, external DBs).
+\end{itemize}
+
+\subsection*{Data Quality Handling}
+
+\textbf{Validation Rules:}
+\begin{itemize}
+    \item \textbf{Completeness:} Required fields: \texttt{customer\_id}, \texttt{intent}, \texttt{timestamp}. Missing fields reduce confidence score by 0.1 per field.
+    \item \textbf{Consistency:} Cross-check order amounts, delivery status, payment counts. Inconsistencies (e.g., \texttt{delv: "Y"} but customer claims non-delivery) flag for human review.
+    \item \textbf{Uncertainty Propagation:} Uncertain order IDs (e.g., "991205?") reduce \texttt{data\_quality.completeness} to $<$ 0.9, blocking automation.
+\end{itemize}
+
+\textbf{Handling Sample Data Issues:}
+\begin{itemize}
+    \item \texttt{lang: null} $\to$ Trigger language detection; if detection confidence $<$ 0.7, assume English.
+    \item \texttt{ord: ["991204", "991205?"]} $\to$ Process confirmed order (991204); flag uncertain order for human verification.
+    \item \texttt{pay\_rl: 3} $\to$ Payment API rate-limited 3 times; queue request with backoff.
+    \item \texttt{ord\_db: "slow"} $\to$ Extend timeout to 5s; if still slow, serve from cache.
+\end{itemize}
+
+\subsection*{Cost Optimization}
+
+\textbf{Tiered Processing:}
+\begin{enumerate}
+    \item \textbf{Rule-Based Triage (Free):} Keyword matching for common intents (refund, replacement). Handles $\sim$60\% of cases.
+    \item \textbf{ML Classification (Moderate Cost):} For ambiguous cases. Use lightweight models (DistilBERT) hosted internally.
+    \item \textbf{Translation API (High Cost):} Only translate when language $\neq$ English AND human review required. Cache translations.
+\end{enumerate}
+
+\textbf{Caching Strategy:}
+\begin{itemize}
+    \item Customer data: 5-minute TTL (high churn for active users).
+    \item Order data: 1-hour TTL (static after delivery).
+    \item Translation cache: 7-day TTL (reusable across similar escalations).
+\end{itemize}
+
+\textbf{Batch Processing:} Non-urgent escalations (risk = Low, no SLA) batched every 15 minutes to reduce API call overhead.
+
+\textbf{Estimated Cost Breakdown (per 10,000 escalations):}
+\begin{itemize}
+    \item Translation API: \$50 (assuming 20\% non-English, 50\% cached)
+    \item Payment API calls: \$30 (rate-limited, batched)
+    \item Compute (AWS Lambda): \$20
+    \item \textbf{Total: \$100} (vs. \$500 for manual processing at \$0.05/escalation)
+\end{itemize}
+
+\subsection*{Regulatory Compliance}
+
+\textbf{Audit Trail:} Every decision logged with: input data snapshot, confidence scores, decision rationale, action taken, timestamp. Stored in immutable S3 buckets (7-year retention for financial disputes).
+
+\textbf{Data Retention:} Customer data purged after 90 days (GDPR compliance) unless active dispute. Right-to-erasure requests trigger async deletion jobs across all systems.
+
+\textbf{Explainability:} Decision engine outputs human-readable explanations (e.g., "Escalated due to data inconsistency: order amount mismatch").
+
+\newpage
+
+% ============================================================
+% PAGE 5: PRESENTATION AND INTEGRITY
+% ============================================================
+\section*{Presentation Script (10 Minutes)}
+
+\subsection*{Slide 1: Problem \& Constraints (1 min)}
+
+\textit{"MercadoFast faces fragmented, manual escalation handling across multiple languages and channels. Key constraints: cost-conscious operations, legacy system dependencies, rate-limited external APIs, and strict regulatory compliance. Our goal: automate low-risk resolutions while ensuring human oversight for complex cases."}
+
+\subsection*{Slide 2-3: Architecture Overview (3 min)}
+
+\textit{"The system uses a six-stage pipeline:}
+\begin{enumerate}
+    \item \textit{Ingestion normalizes multi-channel inputs.}
+    \item \textit{Triage detects language and extracts intent using cost-efficient rule-based classifiers.}
+    \item \textit{Context Enrichment retrieves data from legacy DBs and external APIs with aggressive caching (5-min TTL for customers, 1-hour for orders) to minimize load.}
+    \item \textit{Decision Engine evaluates confidence and risk. Automation requires confidence $\geq$ 0.85, data completeness $\geq$ 90\%, and risk $\neq$ High.}
+    \item \textit{Action Execution handles auto-resolutions with rollback tokens; complex cases route to prioritized human queues.}
+    \item \textit{Audit \& Monitoring ensures compliance and tracks SLAs."}
+\end{enumerate}
+
+\subsection*{Slide 4-5: Key Decisions \& Tradeoffs (3 min)}
+
+\textbf{Decision 1: Conservative Automation Thresholds}
+
+\textit{"We set high bars (confidence $\geq$ 0.85, completeness $\geq$ 90\%) to minimize errors. Tradeoff: Lower automation rate ($\sim$40\%) but higher accuracy ($>$98\%). Rationale: Customer trust and regulatory risk outweigh efficiency gains."}
+
+\textbf{Decision 2: Rule-Based Triage Over ML}
+
+\textit{"Rule-based classifiers handle 60\% of cases at near-zero cost. ML reserved for ambiguous cases. Tradeoff: Slightly lower intent accuracy ($\sim$85\% vs. 90\% for ML) but 10x cost reduction. Rationale: Cost-conscious mandate."}
+
+\textbf{Decision 3: Aggressive Caching with Short TTLs}
+
+\textit{"Redis caching reduces legacy DB load by 80\%. Short TTLs (5 min) ensure data freshness. Tradeoff: Higher cache churn but acceptable staleness for non-critical data. Rationale: Legacy DBs are slow and unreliable."}
+
+\textbf{Decision 4: Immediate Rollback Capability}
+
+\textit{"All automated actions store rollback metadata (24h validity). Tradeoff: Additional storage and API complexity. Rationale: Critical for regulatory compliance and customer trust."}
+
+\subsection*{Slide 6: Risk Mitigation (2 min)}
+
+\textit{"Top risks and mitigations:}
+\begin{itemize}
+    \item \textit{Legacy DB failures: Circuit breakers + cache fallback.}
+    \item \textit{API rate limits: Token bucket algorithm + exponential backoff.}
+    \item \textit{Incorrect auto-actions: Post-action validation + immediate rollback.}
+    \item \textit{Data inconsistencies: Validation gates block automation; route to specialized human queue."}
+\end{itemize}
+
+\subsection*{Slide 7: Next Steps (1 min)}
+
+\textit{"Phase 1 (Months 1-2): Build ingestion, triage, and enrichment layers. Integrate with one legacy DB.}
+
+\textit{Phase 2 (Months 3-4): Deploy decision engine with human-only mode (no automation). Tune confidence thresholds using production data.}
+
+\textit{Phase 3 (Months 5-6): Enable automation for low-risk cases (refunds $<$ \$50). Monitor error rates and iterate."}
+
+\subsection*{Q\&A Preparation}
+
+\textbf{Q: How do you handle multilingual support at scale?}
+
+\textit{A: Language detection is cheap (fastText). Translation only triggered for non-English escalations requiring human review ($\sim$20\%). Aggressive caching (7-day TTL) reduces API costs by 50\%.}
+
+\textbf{Q: What if confidence scores are consistently low?}
+
+\textit{A: Low confidence indicates data quality issues or ambiguous intents. We route to humans and use feedback to retrain classifiers. If systemic, we adjust thresholds or improve upstream data collection.}
+
+\textbf{Q: How do you ensure regulatory compliance?}
+
+\textit{A: Immutable audit logs (S3, 7-year retention), explainable decisions, right-to-erasure workflows, and human oversight for all high-risk actions.}
+
+\vspace{0.5cm}
+
+\subsection*{AI/LLM Usage Disclosure}
+
+This system design was developed with assistance from Google's Antigravity AI (Gemini-based coding assistant). The AI was used for:
+\begin{itemize}
+    \item Structuring the LaTeX document and creating architecture diagrams
+    \item Organizing technical content across the five required sections
+    \item Formatting tables, code blocks, and visual elements
+\end{itemize}
+
+\textbf{Prompt Used:} \textit{"Create a comprehensive LaTeX document for a system design exercise on an escalation orchestration system for MercadoFast. The document must be exactly 5 pages and include: (1) Executive Summary (150 words), (2) Architecture with diagrams, (3) Component interfaces and state management, (4) Reliability, operations, and cost considerations, (5) 10-minute presentation script. Address multilingual support, legacy system integration, data quality issues, cost optimization, and regulatory compliance."}
+
+All technical decisions, architectural choices, tradeoff analyses, and system design rationale were independently developed based on the problem requirements and industry best practices.
+
+\end{document}

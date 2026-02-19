@@ -1,0 +1,10 @@
+{
+  "/ai-images/page": "app/ai-images/page.js",
+  "/auth/callback/page": "app/auth/callback/page.js",
+  "/auth/login/page": "app/auth/login/page.js",
+  "/dashboard/page": "app/dashboard/page.js",
+  "/dashboard/workflows/page": "app/dashboard/workflows/page.js",
+  "/images/history/page": "app/images/history/page.js",
+  "/page": "app/page.js",
+  "/social-scraper/page": "app/social-scraper/page.js"
+}
